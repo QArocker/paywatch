@@ -66,8 +66,8 @@ const readAll = (sub) => { const m = {}, d = path.join(dir, sub); if (fs.existsS
   const STAT_NOT_PAID = { "2026-09-30": "not paid: first 30 days on the job (BC rules)" };
   const statIsOff = (d) => { const v = (state.settings.statOff || {})[d]; return v === undefined ? !!STAT_NOT_PAID[d] : !!v; };
   const holsPaid = (p) => holsIn(p).filter((d) => !statIsOff(d));
-  // Home study: paid hours done at home, entered per day in the Shifts list. Paid at straight time, on top of shifts and holidays,
-  // and counted in that week's hours for the weekly 40 h / 48 h overtime rules.
+  // Home study: paid hours done at home, entered per day in the Shifts list. Paid at straight time, on top of shifts and holidays.
+  // It does NOT count toward the weekly 40 h / 48 h overtime rules: the Dec 4, 2026 stub paid 2.5 h of it that way.
   const studyOn = (d) => Math.max(0, num((state.settings.study || {})[d]));
   const studyIn = (p) => Object.keys(state.settings.study || {}).filter((d) => d >= p.from && d <= p.to).reduce((a, d) => a + studyOn(d), 0);
   const holHoursFor = (p) => { const o = statOverride(p); return o !== null ? o : holsPaid(p).length * num(state.settings.statDayHours, 10); };
@@ -147,7 +147,7 @@ const readAll = (sub) => { const m = {}, d = path.join(dir, sub); if (fs.existsS
     return 0;
   }
 
-  let TODAY_SEGS = null;
+  let TODAY_SEGS = null, WEEK_TOTALS = {};   // WEEK_TOTALS: week start -> { st, tot } minutes counted toward the weekly 40 h / 48 h
   function computeAll(now, extra) {
     const S = state.settings, rate = num(S.rate);
     const otA = num(S.otAfter, 10) * 60, dtA = Math.max(num(S.dtAfter, 12) * 60, otA);
@@ -165,26 +165,26 @@ const readAll = (sub) => { const m = {}, d = path.join(dir, sub); if (fs.existsS
       const W = wk[weekKey(d)] || (wk[weekKey(d)] = { st: 0, tot: 0 });
       const hol = HOL[d] || null;
       if (hol) { const cr = statCreditOn(d); W.st += cr; W.tot += cr; }
-      const sc = studyOn(d) * 60;   // home study counts in the week's hours, after that day's shift
-      if (!state.shifts[d]) { W.st += sc; W.tot += sc; continue; }
+      if (!state.shifts[d]) continue;
       const b = calc(d, state.shifts[d], now), P = b.paid;
       // Art. 5.11(a): starting with less than 10 h of rest pays the overtime rate until those 10 h would have been up
       let restMin = 0;
       if (restA > 0 && b.startAt) { const pe = prevShiftEnd(d); if (pe && pe <= b.startAt) restMin = Math.max(0, restA - (b.startAt - pe) / 60000); }
       const multAt = (x, st, tot) => Math.max(x < otA ? 1 : x < dtA ? 1.5 : 2, x < restMin ? 1.5 : 1, st >= wOt ? 1.5 : 1, tot >= wDt ? 2 : 1, hol ? 1.5 : 1);
-      let st = W.st, tot = W.tot, x = 0, sM = 0, oM = 0, dM = 0;
+      let st = W.st, tot = W.tot, x = 0, sM = 0, oM = 0, dM = 0, wkO = 0, wkD = 0;   // wkO / wkD: minutes worked after a weekly limit was passed
       // pay multiplier by paid minute for the whole day (for the watch), from this day's starting week totals
       let segs = null;
       if (d >= ymd(addDays(now, -1))) { segs = [[0, multAt(0, st, tot)]]; let s3 = st, t3 = tot; for (let y = 0; y < 1440; y++) { const m = multAt(y, s3, t3); if (m !== segs[segs.length - 1][1]) segs.push([y, m]); if (m === 1) s3 += 1; t3 += 1; } }
-      while (x < P - 1e-9) { const len = Math.min(1, P - x), m = multAt(x, st, tot); if (m === 1) { sM += len; st += len; } else if (m === 1.5) oM += len; else dM += len; tot += len; x += len; }
+      while (x < P - 1e-9) { const len = Math.min(1, P - x), m = multAt(x, st, tot), wkHit = st >= wOt - 1e-9 || tot >= wDt - 1e-9; if (m === 1) { sM += len; st += len; } else if (m === 1.5) oM += len; else dM += len; if (wkHit) { if (m >= 2) wkD += len; else wkO += len; } tot += len; x += len; }
       const mult = multAt(P, st, tot);
       let nextAt = null;
       let nextMult = null;
       if (b.status === "live") { let y = P, s2 = st, t2 = tot, prev = mult; while (y < P + 1440) { const m = multAt(y, s2, t2); if (m > prev) { nextAt = y - P; nextMult = m; break; } prev = m; if (m === 1) s2 += 1; t2 += 1; y += 1; } }
-      W.st = st + sc; W.tot = tot + sc;
+      W.st = st; W.tot = tot;
       const prem = shiftPremium(state.shifts[d].start);
-      R[d] = { ...b, st: sM, ot: oM, dt: dM, gross: rate / 60 * (sM + 1.5 * oM + 2 * dM) + prem * P / 60, prem, mult, nextAt, nextMult, hol, weekStraight: st, segs, restMin };
+      R[d] = { ...b, st: sM, ot: oM, dt: dM, gross: rate / 60 * (sM + 1.5 * oM + 2 * dM) + prem * P / 60, prem, wkO, wkD, mult, nextAt, nextMult, hol, weekStraight: st, segs, restMin };
     }
+    WEEK_TOTALS = wk;
     // today's rate steps even before a shift is entered (the watch can start one): from this week's totals so far
     const td = ymd(now);
     if (R[td] && R[td].segs) TODAY_SEGS = R[td].segs;
